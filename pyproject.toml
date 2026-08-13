@@ -1,0 +1,16 @@
+[project]
+name = "axiom"
+version = "1.0.0"
+description = "Local terminal-first workflow manager: tasks, meeting notes, mindmaps, reminders, HTML reports."
+requires-python = ">=3.10"
+dependencies = ["textual>=0.80"]
+
+[project.scripts]
+axiom = "axiom.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["axiom", "axiom.tui"]
