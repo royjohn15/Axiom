@@ -50,6 +50,30 @@ def render(due_soon_days: int = 3) -> str:
     out.append(f" {c('◆ AXIOM', 'bold', 'magenta')}  {c(greeting + ', Roy', 'bold')}"
                f"  {c(today.strftime('%A %d %B %Y'), 'dim')}")
 
+    # What's fixed in the day comes before what you can move around it.
+    if ov["today_sched"]:
+        out.append("")
+        out.append(f"  {c('TODAY', 'magenta', 'bold')}")
+        for o in ov["today_sched"]:
+            past = o["end_dt"] and o["end_dt"] < today
+            span = db.fmt_span(o)
+            line = f"{span:<13} {o['title']}"
+            if o["location"]:
+                line += f"  {o['location']}"
+            if o is ov["next_session"]:
+                line += "  ← next"
+            out.append(f"    {c(line, 'dim') if past else line}")
+    else:
+        # Nothing today doesn't mean nothing scheduled — say so, or a day off
+        # looks identical to an empty timetable.
+        nxt = db.next_occurrence()
+        if nxt:
+            out.append("")
+            out.append(f"  {c('NEXT SESSION', 'magenta', 'bold')}")
+            where = f"  {nxt['location']}" if nxt["location"] else ""
+            out.append(f"    {db.fmt_day(nxt['date'].isoformat())} "
+                       f"{db.fmt_span(nxt)}  {nxt['title']}{where}")
+
     if not ov["open_count"]:
         out.append("")
         out.append(f"  {c('Nothing pending. Inbox zero.', 'green')}")

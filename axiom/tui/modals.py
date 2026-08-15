@@ -22,10 +22,11 @@ class Confirm(ModalScreen[bool]):
 
     BINDINGS = [("escape", "no", "Cancel"), ("y", "yes", "Yes")]
 
-    def __init__(self, question: str, detail: str = ""):
+    def __init__(self, question: str, detail: str = "", yes_label: str = "Delete"):
         super().__init__()
         self.question = question
         self.detail = detail
+        self.yes_label = yes_label
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="dialog small"):
@@ -33,8 +34,8 @@ class Confirm(ModalScreen[bool]):
             if self.detail:
                 yield Static(self.detail, classes="dlg-detail")
             with Horizontal(classes="btns"):
-                yield Button("Delete", variant="error", id="yes")
-                yield Button("Cancel", id="no")
+                yield Button(self.yes_label, variant="error", id="yes")
+                yield Button("Keep", id="no")
 
     @on(Button.Pressed, "#yes")
     def _yes(self) -> None:
@@ -59,7 +60,7 @@ class Help(ModalScreen[None]):
 
     SECTIONS = [
         ("Move around", [
-            ("1 2 3 4", "Today · Tasks · Notes · Mindmaps"),
+            ("1 … 5", "Today · Tasks · Schedule · Notes · Mindmaps"),
             ("/", "jump to the search box"),
             ("F5", "refresh"),
             ("q", "quit"),
@@ -69,6 +70,14 @@ class Help(ModalScreen[None]):
             ("e", "edit the selected task"),
             ("d", "toggle done"),
             ("x", "delete"),
+        ]),
+        ("Schedule", [
+            ("a / e", "add · edit a class or meeting"),
+            ("[ ]", "previous · next week (or day)"),
+            ("t", "jump back to today"),
+            ("w", "switch between day and week"),
+            ("c", "cancel just this session (again to undo)"),
+            ("x", "delete the whole series"),
         ]),
         ("Meeting notes", [
             ("a", "new note"),
@@ -277,6 +286,142 @@ class NoteEdit(ModalScreen[bool]):
         else:
             db.add_meeting(title, meeting_date=when, attendees=attendees,
                            body=body, project=project)
+        self.dismiss(True)
+
+    @on(Button.Pressed, "#cancel")
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+
+KIND_OPTIONS = [("Class", "class"), ("Meeting", "meeting"), ("Other", "event")]
+EVERY_OPTIONS = [("Every week", 1), ("Every 2 weeks", 2), ("Every 3 weeks", 3),
+                 ("Every 4 weeks", 4)]
+REMIND_OPTIONS = [("No reminder", -1), ("At the start", 0), ("5 min before", 5),
+                  ("10 min before", 10), ("15 min before", 15),
+                  ("30 min before", 30), ("1 hour before", 60)]
+
+
+class ScheduleEdit(ModalScreen[bool]):
+    """Create or edit a class / recurring meeting / one-off.
+
+    The whole timetable is one text field on purpose: "mon 9-10, tue 8-9" is
+    faster to type than any grid of day checkboxes, and it's the same syntax the
+    CLI takes, so there's only one thing to learn.
+    """
+
+    BINDINGS = [("escape", "cancel", "Cancel"), ("ctrl+s", "save", "Save")]
+
+    def __init__(self, event_id: int | None = None, kind: str = "class"):
+        super().__init__()
+        self.event_id = event_id
+        self.row = db.get_event(event_id) if event_id else None
+        self.kind0 = self.row["kind"] if self.row else kind
+
+    def compose(self) -> ComposeResult:
+        r = self.row
+        spec = db.slots_spec(db.event_slots(self.event_id)) if r else ""
+        with Vertical(classes="dialog"):
+            yield Label("Edit schedule entry" if r else "New schedule entry",
+                        classes="dlg-title")
+            with VerticalScroll(classes="dlg-body"):
+                yield Label("Title")
+                yield Input(value=r["title"] if r else "",
+                            placeholder="Physiology", id="title")
+                yield Label("When")
+                yield Input(value=spec, id="when",
+                            placeholder="mon 9-10, tue 8-9")
+                yield Static("Group days: mon/wed 9-10 · One-off: 2026-09-01 15:00-16:00",
+                             classes="dlg-hint")
+                with Horizontal(classes="row"):
+                    with Vertical():
+                        yield Label("Kind")
+                        yield Select(KIND_OPTIONS, value=self.kind0,
+                                     allow_blank=False, id="kind")
+                    with Vertical():
+                        yield Label("Where")
+                        yield Input(value=r["location"] if r else "",
+                                    placeholder="LT 2", id="where")
+                    with Vertical():
+                        yield Label("Project")
+                        yield Input(value=r["project"] if r else "",
+                                    placeholder="optional", id="project")
+                with Horizontal(classes="row"):
+                    with Vertical():
+                        yield Label("Runs from")
+                        yield Input(value=(r["starts_on"] or "") if r else "",
+                                    placeholder="term start", id="starts")
+                    with Vertical():
+                        yield Label("Runs until")
+                        yield Input(value=(r["ends_on"] or "") if r else "",
+                                    placeholder="term end", id="ends")
+                with Horizontal(classes="row"):
+                    with Vertical():
+                        yield Label("Repeat")
+                        yield Select(EVERY_OPTIONS,
+                                     value=(r["interval_weeks"] or 1) if r else 1,
+                                     allow_blank=False, id="every")
+                    with Vertical():
+                        yield Label("Remind me")
+                        yield Select(REMIND_OPTIONS,
+                                     value=self._remind_value(r), allow_blank=False,
+                                     id="remind")
+                yield Label("Notes")
+                yield TextArea(r["notes"] if r else "", id="notes", classes="ta-small")
+            yield Static("", id="err", classes="err")
+            yield Static("Enter save · Esc cancel · Tab next field", classes="dlg-hint")
+            with Horizontal(classes="btns"):
+                yield Button("Save", variant="primary", id="save")
+                yield Button("Cancel", id="cancel")
+
+    @staticmethod
+    def _remind_value(r) -> int:
+        if not r:
+            return 10
+        allowed = [v for _, v in REMIND_OPTIONS]
+        return r["remind_min"] if r["remind_min"] in allowed else 10
+
+    def on_mount(self) -> None:
+        self.query_one("#title", Input).focus()
+
+    def _fail(self, msg: str) -> None:
+        self.query_one("#err", Static).update(msg)
+
+    @on(Input.Submitted)
+    @on(Button.Pressed, "#save")
+    def action_save(self) -> None:
+        title = self.query_one("#title", Input).value.strip()
+        if not title:
+            self._fail("A title is required.")
+            return
+        try:
+            slots = db.parse_slots(self.query_one("#when", Input).value)
+        except ValueError as exc:
+            self._fail(f"When: {exc}")
+            return
+        if not slots:
+            self._fail("When: say what days and times, e.g. mon 9-10, tue 8-9")
+            return
+        starts = self.query_one("#starts", Input).value.strip()
+        ends = self.query_one("#ends", Input).value.strip()
+        for label, val in (("Runs from", starts), ("Runs until", ends)):
+            if val:
+                try:
+                    db.parse_when(val)
+                except ValueError as exc:
+                    self._fail(f"{label}: {exc}")
+                    return
+        fields = dict(
+            title=title, kind=str(self.query_one("#kind", Select).value),
+            location=self.query_one("#where", Input).value.strip(),
+            project=self.query_one("#project", Input).value.strip(),
+            notes=self.query_one("#notes", TextArea).text,
+            starts_on=starts or None, ends_on=ends or None,
+            interval_weeks=int(self.query_one("#every", Select).value),
+            remind_min=int(self.query_one("#remind", Select).value))
+        if self.event_id:
+            db.update_event(self.event_id, slots=slots, **fields)
+        else:
+            db.add_event(slots=slots, **fields)
         self.dismiss(True)
 
     @on(Button.Pressed, "#cancel")

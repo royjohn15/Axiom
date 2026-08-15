@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import shutil
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import db
@@ -150,6 +150,153 @@ def cmd_map(a) -> int:
     return 0
 
 
+# ------------------------------------------------------------- schedule
+
+def _slots_from_args(a):
+    """Build slot rows from --at, honouring any --on dates for one-offs."""
+    if not a.at:
+        raise ValueError("say when with --at, e.g. --at 'mon 9-10, tue 8-9'")
+    return db.parse_slots(a.at, dates=a.on or None)
+
+
+def _print_agenda(occs, empty="Nothing scheduled.") -> None:
+    if not occs:
+        print(empty)
+        nxt = db.next_occurrence()
+        if nxt:
+            print(f"  Next up: {nxt['title']} · {db.fmt_day(nxt['date'].isoformat())} "
+                  f"{db.fmt_span(nxt)}")
+        return
+    last = None
+    nowdt = datetime.now()
+    for o in occs:
+        if o["date"] != last:
+            last = o["date"]
+            label = db.fmt_day(o["date"].isoformat())
+            print(f"\n{o['date']:%a %d %b}" + (f"  ({label})" if label in
+                  ("today", "tomorrow", "yesterday") else ""))
+        past = "·" if o["end_dt"] and o["end_dt"] < nowdt else " "
+        where = f"  {o['location']}" if o["location"] else ""
+        proj = f"  [{o['project']}]" if o["project"] else ""
+        print(f" {past} {db.fmt_span(o):<13} {o['title'][:34]:<36}"
+              f"#{o['event_id']}{where}{proj}")
+    print(f"\n{len(occs)} session(s)")
+
+
+def cmd_sched(a) -> int:
+    db.init()
+    action = getattr(a, "action", None)
+
+    if action == "add":
+        try:
+            slots = _slots_from_args(a)
+        except ValueError as exc:
+            print(exc, file=sys.stderr)
+            return 2
+        eid = db.add_event(a.title, kind=a.kind, slots=slots, project=a.project or "",
+                           location=a.room or "", notes=a.notes or "",
+                           starts_on=a.starts_on, ends_on=a.ends_on,
+                           interval_weeks=a.every, remind_min=a.remind)
+        print(f"Added {a.kind} #{eid}: {a.title}")
+        print(f"  {db.fmt_slots(db.event_slots(eid))}")
+        return 0
+
+    if action == "edit":
+        ev = db.get_event(a.id)
+        if not ev:
+            print(f"No event #{a.id}", file=sys.stderr)
+            return 1
+        fields, slots = {}, None
+        if a.on and not a.at:
+            print("--on needs --at as well, so I know what time to use",
+                  file=sys.stderr)
+            return 2
+        if a.at:
+            try:
+                slots = _slots_from_args(a)
+            except ValueError as exc:
+                print(exc, file=sys.stderr)
+                return 2
+        for arg, col in (("title", "title"), ("kind", "kind"), ("project", "project"),
+                         ("room", "location"), ("notes", "notes"),
+                         ("starts_on", "starts_on"), ("ends_on", "ends_on"),
+                         ("every", "interval_weeks"), ("remind", "remind_min")):
+            v = getattr(a, arg, None)
+            if v is not None:
+                fields[col] = v
+        db.update_event(a.id, slots=slots, **fields)
+        ev = db.get_event(a.id)
+        print(f"Updated #{a.id}: {ev['title']}")
+        print(f"  {db.fmt_slots(db.event_slots(a.id))}")
+        return 0
+
+    if action == "rm":
+        for eid in a.ids:
+            ev = db.get_event(eid)
+            if not ev:
+                print(f"No event #{eid}", file=sys.stderr)
+                continue
+            db.delete_event(eid)
+            print(f"Deleted #{eid} {ev['title']}")
+        return 0
+
+    if action in ("cancel", "restore"):
+        ev = db.get_event(a.id)
+        if not ev:
+            print(f"No event #{a.id}", file=sys.stderr)
+            return 1
+        when = db.parse_when(a.on).date()
+        if action == "cancel":
+            db.skip_occurrence(a.id, when, reason=a.reason or "")
+            print(f"Cancelled {ev['title']} on {when:%a %d %b %Y}")
+        else:
+            db.unskip_occurrence(a.id, when)
+            print(f"Restored {ev['title']} on {when:%a %d %b %Y}")
+        return 0
+
+    if action == "list":
+        rows = db.events(kind=a.kind, project=a.project, search=a.search)
+        if not rows:
+            print("Nothing in the schedule yet. Add one with:\n"
+                  "  axiom class \"Physiology\" --at \"mon 9-10, tue 8-9\"")
+            return 0
+        for ev in rows:
+            window = ""
+            if ev["starts_on"] or ev["ends_on"]:
+                window = f"  ({ev['starts_on'] or '…'} → {ev['ends_on'] or '…'})"
+            every = f"  every {ev['interval_weeks']}w" if ev["interval_weeks"] > 1 else ""
+            print(f"#{ev['id']:<4} {ev['kind']:<8} {ev['title'][:30]:<32}"
+                  f"{db.fmt_slots(db.event_slots(ev['id']), limit=3)}{every}{window}")
+            skips = db.event_skips(ev["id"])
+            future = [s for s in skips if s["on_date"] >= datetime.now().date().isoformat()]
+            if future:
+                print("      cancelled: " + ", ".join(s["on_date"] for s in future[:5]))
+        print(f"\n{len(rows)} scheduled item(s)")
+        return 0
+
+    # no action -> show the agenda
+    start = db.parse_when(a.date).date() if a.date else datetime.now().date()
+    if a.week:
+        start -= timedelta(days=start.weekday())
+        span = 6
+    else:
+        span = max(0, a.days - 1)
+    occs = db.occurrences(start, start + timedelta(days=span),
+                          kind=a.kind, project=a.project, search=a.search)
+    head = (f"{start:%a %d %b}" if span == 0
+            else f"{start:%a %d %b} → {start + timedelta(days=span):%a %d %b}")
+    print(f"Schedule · {head}")
+    _print_agenda(occs)
+    return 0
+
+
+def cmd_class(a) -> int:
+    """`axiom class` is `axiom sched add --kind class`, because it's the common one."""
+    a.action = "add"
+    a.kind = "class"
+    return cmd_sched(a)
+
+
 def cmd_brief(a) -> int:
     from . import brief
     return brief.main(once_per_day=a.once_per_day, due_soon_days=a.days)
@@ -247,6 +394,75 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("title", nargs="?")
     m.add_argument("--list", "-l", action="store_true")
     m.set_defaults(func=cmd_map)
+
+    # --------------------------------------------------------- schedule
+    AT_HELP = ("when it meets: \"mon 9-10, tue 8-9\". Group days with a slash "
+               "(\"mon/wed/fri 14:00-15:30\"), give a date for a one-off "
+               "(\"2026-09-01 15:00-16:00\")")
+
+    def sched_fields(sp, required_title=True):
+        """The flags shared by `sched add`, `sched edit` and `class`."""
+        if required_title:
+            sp.add_argument("title")
+        sp.add_argument("--at", help=AT_HELP)
+        sp.add_argument("--on", action="append",
+                        help="a specific date for a one-off (repeatable)")
+        sp.add_argument("--room", "-w", help="where it happens")
+        sp.add_argument("--project", "-P")
+        sp.add_argument("--notes", "-n")
+        sp.add_argument("--from", dest="starts_on", help="first date it runs (term start)")
+        sp.add_argument("--until", dest="ends_on", help="last date it runs (term end)")
+        sp.add_argument("--every", type=int, default=1,
+                        help="repeat every N weeks (2 = fortnightly)")
+        sp.add_argument("--remind", type=int, default=10,
+                        help="minutes before it starts (-1 for no reminder)")
+        return sp
+
+    sc = sub.add_parser("sched", help="classes, recurring and one-off meetings")
+    sc.add_argument("--week", "-w", action="store_true", help="show the whole week")
+    sc.add_argument("--days", type=int, default=1, help="how many days to show")
+    sc.add_argument("--date", "-d", help="start from this day (default: today)")
+    sc.add_argument("--kind", "-k", choices=list(db.EVENT_KINDS))
+    sc.add_argument("--project", "-P")
+    sc.add_argument("--search", "-s")
+    sc.set_defaults(func=cmd_sched, action=None)
+    scs = sc.add_subparsers(dest="action")
+
+    sa = sched_fields(scs.add_parser("add", help="add a class or meeting"))
+    sa.add_argument("--kind", "-k", choices=list(db.EVENT_KINDS), default="class")
+    sa.set_defaults(func=cmd_sched)
+
+    se = scs.add_parser("edit", help="change a scheduled item")
+    se.add_argument("id", type=int)
+    se.add_argument("--title")
+    sched_fields(se, required_title=False)
+    se.add_argument("--kind", "-k", choices=list(db.EVENT_KINDS))
+    # Defaults must be None here or every edit would silently reset these.
+    se.set_defaults(func=cmd_sched, every=None, remind=None)
+
+    sl = scs.add_parser("list", help="list the schedule definitions")
+    sl.add_argument("--kind", "-k", choices=list(db.EVENT_KINDS))
+    sl.add_argument("--project", "-P")
+    sl.add_argument("--search", "-s")
+    sl.set_defaults(func=cmd_sched)
+
+    sr = scs.add_parser("rm", help="delete scheduled item(s)")
+    sr.add_argument("ids", nargs="+", type=int)
+    sr.set_defaults(func=cmd_sched)
+
+    sx = scs.add_parser("cancel", help="cancel one occurrence (holiday, etc.)")
+    sx.add_argument("id", type=int)
+    sx.add_argument("--on", required=True, help="which day to cancel")
+    sx.add_argument("--reason", "-r")
+    sx.set_defaults(func=cmd_sched)
+
+    st = scs.add_parser("restore", help="undo a cancelled occurrence")
+    st.add_argument("id", type=int)
+    st.add_argument("--on", required=True)
+    st.set_defaults(func=cmd_sched)
+
+    cl = sched_fields(sub.add_parser("class", help="shorthand for `sched add --kind class`"))
+    cl.set_defaults(func=cmd_class)
 
     b = sub.add_parser("brief", help="print the daily overview")
     b.add_argument("--once-per-day", action="store_true",

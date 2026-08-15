@@ -83,7 +83,25 @@ def gather(date_from=None, date_to=None, date_field="activity", status=None,
              if (not lo or m["meeting_date"] >= lo) and (not hi or m["meeting_date"] <= hi)]
     mm = [m for m in db.maps(search=search)
           if (not lo or m["updated_at"] >= lo) and (not hi or m["updated_at"] <= hi)]
+
+    # A recurring class has no end, so "all data" can't mean "every occurrence
+    # ever". With no range the sessions list shows the fortnight ahead; the
+    # weekly timetable below it is the range-independent picture.
+    evs = db.events(project=project, search=search)
+    if lo or hi:
+        s_from = date.fromisoformat(lo[:10]) if lo else date.today()
+        s_to = date.fromisoformat(hi[:10]) if hi else date.today() + timedelta(days=13)
+        sess_note = "in the selected range"
+    else:
+        s_from, s_to = date.today(), date.today() + timedelta(days=13)
+        sess_note = "next 14 days"
+    if (s_to - s_from).days > 400:            # keep the expansion bounded
+        s_to = s_from + timedelta(days=400)
+    sessions = db.occurrences(s_from, s_to, project=project, search=search)
+
     return {"tasks": tasks, "meetings": meets, "maps": mm,
+            "events": evs, "sessions": sessions, "sess_note": sess_note,
+            "sess_from": s_from, "sess_to": s_to,
             "lo": lo, "hi": hi, "date_field": date_field}
 
 
@@ -312,6 +330,61 @@ def meetings_section(meets) -> str:
     return "".join(out)
 
 
+KIND_SLOT = {"class": 0, "meeting": 2, "event": 3}
+
+
+def timetable_section(evs) -> str:
+    """The repeating week — the thing you'd pin above a desk."""
+    cols: dict[int, list] = {i: [] for i in range(7)}
+    any_weekly = False
+    for ev in evs:
+        for s in db.event_slots(ev["id"]):
+            if s["weekday"] is None:
+                continue
+            any_weekly = True
+            cols[s["weekday"]].append((s["start_time"], s["end_time"], ev))
+    if not any_weekly:
+        return ""
+    out = ['<div class="tt">']
+    for wd in range(7):
+        items = sorted(cols[wd], key=lambda x: x[0])
+        cells = "".join(
+            f'<li class="tt-item k{KIND_SLOT.get(ev["kind"], 3)}">'
+            f'<span class="tt-time">{e(st)}{"–" + e(en) if en else ""}</span>'
+            f'<span class="tt-name">{e(ev["title"])}</span>'
+            + (f'<span class="tt-where">{e(ev["location"])}</span>'
+               if ev["location"] else "")
+            + "</li>"
+            for st, en, ev in items) or '<li class="tt-free">—</li>'
+        out.append(f'<div class="tt-col"><h4>{db.DAY_ABBR[wd]}</h4>'
+                   f'<ul class="tt-list">{cells}</ul></div>')
+    out.append("</div>")
+    return "".join(out)
+
+
+def sessions_section(sessions, note: str, limit: int = 300) -> str:
+    if not sessions:
+        return f"<p class='empty'>No sessions {e(note)}.</p>"
+    rows = []
+    for o in sessions[:limit]:
+        rows.append(
+            "<tr>"
+            f'<td>{o["date"]:%a %d %b %Y}</td>'
+            f'<td class="num">{e(db.fmt_span(o))}</td>'
+            f'<td><span class="t-title">{e(o["title"])}</span></td>'
+            f'<td>{e(o["location"])}</td>'
+            f'<td>{e(o["project"])}</td>'
+            f'<td><span class="pill st s{KIND_SLOT.get(o["kind"], 3)}">'
+            f'{e("One-off" if o["one_off"] else o["kind"].title())}</span></td>'
+            "</tr>")
+    more = (f'<p class="muted">Showing the first {limit} of {len(sessions)}.</p>'
+            if len(sessions) > limit else "")
+    return ('<div class="tbl-wrap"><table class="tbl">'
+            "<thead><tr><th>Date</th><th>Time</th><th>What</th><th>Where</th>"
+            "<th>Project</th><th>Kind</th></tr></thead>"
+            f'<tbody>{"".join(rows)}</tbody></table></div>{more}')
+
+
 def maps_section(maps) -> str:
     if not maps:
         return "<p class='empty'>No mindmaps in range.</p>"
@@ -456,6 +529,21 @@ section{margin-bottom:8px}
 .actions ul{list-style:none;padding:0;margin:0;font-size:13px}
 .actions li{padding:2px 0}
 .actions li.done{color:var(--ink-3);text-decoration:line-through}
+.tt{display:grid;grid-template-columns:repeat(7,1fr);gap:8px}
+.tt-col{background:var(--surface);border:1px solid var(--line);border-radius:10px;
+  padding:10px 8px;min-width:0}
+.tt-col h4{margin:0 0 8px;font-size:11px;letter-spacing:.1em;text-transform:uppercase;
+  color:var(--ink-3);text-align:center}
+.tt-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
+.tt-item{border-left:3px solid var(--line);padding:4px 0 4px 7px;font-size:12px;
+  display:flex;flex-direction:column;gap:1px;min-width:0}
+.tt-item.k0{border-left-color:var(--s0)} .tt-item.k2{border-left-color:var(--s2)}
+.tt-item.k3{border-left-color:var(--s3)}
+.tt-time{color:var(--ink-3);font-variant-numeric:tabular-nums;font-size:11px}
+.tt-name{font-weight:560;overflow-wrap:anywhere}
+.tt-where{color:var(--ink-3);font-size:11px;overflow-wrap:anywhere}
+.tt-free{color:var(--line);text-align:center;font-size:12px}
+@media (max-width:820px){.tt{grid-template-columns:repeat(2,1fr)}}
 .mm-root{font-weight:640;font-size:15px;padding:6px 12px;border-radius:8px;
   background:var(--surface-2);display:inline-block;margin-bottom:8px}
 .mm-branch{list-style:none;margin:0;padding-left:18px;border-left:2px solid var(--line)}
@@ -474,7 +562,10 @@ footer{margin-top:46px;padding-top:16px;border-top:1px solid var(--line);
   .wrap{max-width:none;padding:0}
   @page{margin:14mm 12mm}
   h2{margin-top:20px;page-break-after:avoid}
-  .tile,.note,.mindmap,.card,.bar-row,tr{break-inside:avoid;page-break-inside:avoid}
+  .tile,.note,.mindmap,.card,.bar-row,tr,.tt,.tt-col{break-inside:avoid;
+    page-break-inside:avoid}
+  .tt{gap:4px}
+  .tt-col{padding:6px 5px}
   .tbl-wrap{overflow:visible;border:1px solid #ccc}
   .tbl{min-width:0;font-size:9pt}
   .tbl tbody tr:hover{background:none}
@@ -487,8 +578,20 @@ footer{margin-top:46px;padding-top:16px;border-top:1px solid var(--line);
 
 def build_html(sel: dict, filters_desc: list[str], title="Axiom Report") -> str:
     tasks, meets, maps_ = sel["tasks"], sel["meetings"], sel["maps"]
+    evs, sessions = sel.get("events", []), sel.get("sessions", [])
     s = summarize(tasks)
     gen = datetime.now()
+
+    timetable = timetable_section(evs)
+    sched_html = ""
+    if evs:
+        sched_html = (
+            (f'<section><h2>Weekly timetable</h2>{timetable}</section>'
+             if timetable else "")
+            + f'<section><h2>Sessions <span class="muted">'
+              f'({len(sessions)} · {e(sel.get("sess_note", ""))})</span></h2>'
+              f'{sessions_section(sessions, sel.get("sess_note", "in this range"))}'
+              f'</section>')
 
     if sel["lo"] or sel["hi"]:
         rng = (f"{db.fmt_when(sel['lo']) if sel['lo'] else 'the beginning'}"
@@ -540,6 +643,8 @@ def build_html(sel: dict, filters_desc: list[str], title="Axiom Report") -> str:
 <section><h2>Tasks <span class="muted">({len(tasks)})</span></h2>
   {task_table(tasks)}</section>
 
+{sched_html}
+
 <section><h2>Meeting notes <span class="muted">({len(meets)})</span></h2>
   {meetings_section(meets)}</section>
 
@@ -547,7 +652,8 @@ def build_html(sel: dict, filters_desc: list[str], title="Axiom Report") -> str:
   {maps_section(maps_)}</section>
 
 <footer><span>Generated by Axiom · {gen:%d %B %Y, %H:%M}</span>
-<span>{len(tasks)} tasks · {len(meets)} notes · {len(maps_)} mindmaps</span></footer>
+<span>{len(tasks)} tasks · {len(evs)} scheduled · {len(meets)} notes ·
+{len(maps_)} mindmaps</span></footer>
 </div></body></html>"""
 
 

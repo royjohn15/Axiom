@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime, timedelta
 
 from rich.text import Text
 from textual import on
@@ -13,8 +13,8 @@ from textual.widgets import (DataTable, Footer, Header, Input, Label, ListItem,
                              ListView, Select, Static, TabbedContent, TabPane, Tree)
 
 from .. import db
-from .modals import (Confirm, Help, NodeEdit, NoteEdit, ReportDialog, TaskEdit,
-                     TextPrompt)
+from .modals import (Confirm, Help, NodeEdit, NoteEdit, ReportDialog, ScheduleEdit,
+                     TaskEdit, TextPrompt)
 
 PRI_STYLE = {3: "bold red", 2: "yellow", 1: "blue", 0: "dim"}
 PRI_TEXT = {3: "high", 2: "med", 1: "low", 0: "—"}
@@ -47,6 +47,8 @@ class TodayPane(VerticalScroll):
             chips.append((f"{len(ov['due_today'])} due today", "yellow"))
         if ov["due_soon"]:
             chips.append((f"{len(ov['due_soon'])} due soon", "blue"))
+        if ov["today_sched"]:
+            chips.append((f"{len(ov['today_sched'])} scheduled", "magenta"))
         chips.append((f"{ov['open_count']} open", "dim"))
         chips.append((f"{ov['done_week']} done this week", "green"))
         for i, (txt, style) in enumerate(chips):
@@ -54,6 +56,26 @@ class TodayPane(VerticalScroll):
                 t.append("  ·  ", style="dim")
             t.append(txt, style=style)
         t.append("\n")
+
+        # The timetable goes first: it's the part of the day you can't move.
+        if ov["today_sched"]:
+            t.append("\nTODAY'S SCHEDULE\n", style="bold magenta")
+            for o in ov["today_sched"]:
+                done_ = o["end_dt"] and o["end_dt"] < now
+                t.append("  ")
+                t.append(f"{db.fmt_span(o):<13}", style="dim" if done_ else "cyan")
+                t.append(o["title"], style="dim" if done_ else "")
+                if o["location"]:
+                    t.append(f"  {o['location']}", style="dim")
+                if o is ov["next_session"]:
+                    t.append("  ← next", style="cyan")
+                t.append("\n")
+        elif ov["next_session"] is None:
+            nxt = db.next_occurrence()
+            if nxt:
+                t.append("\nNEXT SESSION\n", style="bold magenta")
+                t.append(f"  {db.fmt_day(nxt['date'].isoformat())} "
+                         f"{db.fmt_span(nxt)}  {nxt['title']}\n", style="dim")
 
         def section(title, rows, style, limit=None):
             if not rows:
@@ -94,6 +116,8 @@ class TodayPane(VerticalScroll):
         t.append(" add task   ", style="dim")
         t.append("2", style="bold")
         t.append(" tasks   ", style="dim")
+        t.append("3", style="bold")
+        t.append(" schedule   ", style="dim")
         t.append("r", style="bold")
         t.append(" report   ", style="dim")
         t.append("?", style="bold")
@@ -254,6 +278,168 @@ class TasksPane(Vertical):
         if self._filter_state() == self._applied:
             return
         self.reload()
+
+
+# --------------------------------------------------------------- Schedule
+
+class SchedulePane(Vertical):
+    """Week or day view of classes and meetings, expanded from their slots."""
+
+    def compose(self) -> ComposeResult:
+        yield Static(id="sched-head")
+        yield DataTable(id="sched-table", cursor_type="row", zebra_stripes=True)
+        yield Static("", id="sched-detail")
+
+    def on_mount(self) -> None:
+        self.anchor: date = date.today()
+        self.mode = "week"           # a timetable is a week-shaped thing
+        self.occs: list[dict] = []
+        t = self.query_one(DataTable)
+        t.add_columns("Day", "Time", "What", "Where", "Kind")
+        self._fit()
+        self.reload()
+
+    # ------------------------------------------------------------ range
+
+    def _range(self) -> tuple[date, date]:
+        if self.mode == "week":
+            mon = self.anchor - timedelta(days=self.anchor.weekday())
+            return mon, mon + timedelta(days=6)
+        return self.anchor, self.anchor
+
+    def shift(self, n: int) -> None:
+        self.anchor += timedelta(days=7 * n if self.mode == "week" else n)
+        self.reload()
+
+    def go_today(self) -> None:
+        self.anchor = date.today()
+        self.reload()
+
+    def toggle_mode(self) -> None:
+        self.mode = "day" if self.mode == "week" else "week"
+        self.reload()
+
+    # ----------------------------------------------------------- render
+
+    def reload(self) -> None:
+        lo, hi = self._range()
+        table = self.query_one(DataTable)
+        keep = table.cursor_row
+        table.clear()
+        # Cancelled sessions stay visible (struck through) — hiding them makes a
+        # missing class look like data loss, and you need them to undo a cancel.
+        self.occs = db.occurrences(lo, hi, include_skipped=True)
+
+        head = Text()
+        if self.mode == "week":
+            head.append(f"Week of {lo:%a %d %b} – {hi:%a %d %b %Y}", style="bold")
+            rel = (lo - (date.today() - timedelta(days=date.today().weekday()))).days // 7
+            label = {0: "  this week", 1: "  next week", -1: "  last week"}.get(rel, "")
+        else:
+            head.append(f"{lo:%A %d %B %Y}", style="bold")
+            label = {0: "  today", 1: "  tomorrow", -1: "  yesterday"}.get(
+                (lo - date.today()).days, "")
+        head.append(label, style="cyan")
+        head.append(f"   {len(self.occs)} session(s)\n", style="dim")
+        head.append("[ ] ", style="bold")
+        head.append("prev/next  ", style="dim")
+        head.append("t ", style="bold")
+        head.append("today  ", style="dim")
+        head.append("w ", style="bold")
+        head.append("day/week  ", style="dim")
+        head.append("a ", style="bold")
+        head.append("add  ", style="dim")
+        head.append("e ", style="bold")
+        head.append("edit  ", style="dim")
+        head.append("c ", style="bold")
+        head.append("cancel one  ", style="dim")
+        head.append("x ", style="bold")
+        head.append("delete", style="dim")
+        self.query_one("#sched-head", Static).update(head)
+
+        now = datetime.now()
+        nxt = next((o for o in self.occs
+                    if not o["skipped"] and o["start_dt"] >= now), None)
+        last_day = None
+        for o in self.occs:
+            day = ""
+            if o["date"] != last_day:
+                day = f"{o['date']:%a %d %b}"
+                last_day = o["date"]
+            is_today = o["date"] == date.today()
+            past = o["end_dt"] and o["end_dt"] < now
+            base = "dim" if (past or o["skipped"]) else ""
+            title = Text(o["title"], style="strike dim" if o["skipped"] else base)
+            if o is nxt:
+                title.stylize("bold")
+                title.append("  ← next", style="cyan")
+            if o["skipped"]:
+                title.append(f"  cancelled{': ' + o['skip_reason'] if o['skip_reason'] else ''}",
+                             style="red")
+            table.add_row(
+                Text(day, style="bold cyan" if is_today else "bold"),
+                Text(db.fmt_span(o), style=base or ("cyan" if is_today else "")),
+                title,
+                Text(o["location"], style="dim"),
+                Text("one-off" if o["one_off"] else o["kind"], style="dim"))
+        if self.occs:
+            table.move_cursor(row=min(max(keep, 0), len(self.occs) - 1))
+        self._show_detail()
+
+    def on_resize(self) -> None:
+        self._fit()
+
+    def _fit(self) -> None:
+        """Give the sessions the space when the terminal is short.
+
+        The list is the point of this tab; the detail panel is a luxury. Below
+        ~18 rows it has to go, or it starves the table down to its header.
+        """
+        h = self.size.height
+        self.set_class(h < 22, "compact")
+        self.query_one("#sched-detail", Static).display = h >= 14
+
+    def current(self) -> dict | None:
+        t = self.query_one(DataTable)
+        if not self.occs or t.cursor_row is None:
+            return None
+        if 0 <= t.cursor_row < len(self.occs):
+            return self.occs[t.cursor_row]
+        return None
+
+    def _show_detail(self) -> None:
+        d = self.query_one("#sched-detail", Static)
+        o = self.current()
+        if not o:
+            d.update(Text("Nothing scheduled here. Press a to add a class or meeting.",
+                          style="dim"))
+            return
+        ev = db.get_event(o["event_id"])
+        t = Text()
+        t.append(o["title"], style="bold")
+        t.append(f"   #{o['event_id']}\n", style="dim")
+        meta = [f"{o['date']:%a %d %b}", db.fmt_span(o)]
+        if o["location"]:
+            meta.append(o["location"])
+        if o["project"]:
+            meta.append(f"[{o['project']}]")
+        t.append(" · ".join(meta) + "\n", style="dim")
+        if ev:
+            rep = db.fmt_slots(db.event_slots(ev["id"]), limit=4)
+            if ev["interval_weeks"] > 1:
+                rep += f"  (every {ev['interval_weeks']} weeks)"
+            if ev["starts_on"] or ev["ends_on"]:
+                rep += f"  {ev['starts_on'] or '…'} → {ev['ends_on'] or '…'}"
+            t.append("Repeats: " + rep + "\n", style="dim")
+            if ev["remind_min"] >= 0:
+                t.append(f"Reminder: {ev['remind_min']} min before\n", style="dim")
+        if o["notes"]:
+            t.append(o["notes"], style="italic")
+        d.update(t)
+
+    @on(DataTable.RowHighlighted)
+    def _hl(self) -> None:
+        self._show_detail()
 
 
 # ------------------------------------------------------------------ Notes
@@ -421,7 +607,7 @@ class MapsPane(Horizontal):
 
 class AxiomApp(App):
     TITLE = "Axiom"
-    SUB_TITLE = "tasks · notes · mindmaps"
+    SUB_TITLE = "tasks · schedule · notes · mindmaps"
 
     CSS = """
     Screen { background: $surface; }
@@ -436,6 +622,15 @@ class AxiomApp(App):
     #task-table { height: 1fr; }
     #task-detail { height: auto; max-height: 8; padding: 1 2;
                    border-top: solid $panel-lighten-2; background: $panel; }
+
+    #sched-head { height: auto; padding: 1 2 1 2; background: $panel; }
+    /* min-height matters: the detail panel below always has 4-5 lines to show,
+       and without a floor here it took the whole pane on a short terminal,
+       leaving a header row and no sessions — which reads as "nothing saved". */
+    #sched-table { height: 1fr; min-height: 4; }
+    #sched-detail { height: auto; max-height: 7; padding: 1 2;
+                    border-top: solid $panel-lighten-2; background: $panel; }
+    SchedulePane.compact #sched-detail { max-height: 3; padding: 0 2; }
 
     #note-list-col { width: 38; border-right: solid $panel-lighten-2; }
     #note-list { height: 1fr; }
@@ -481,8 +676,9 @@ class AxiomApp(App):
         Binding("q", "quit", "Quit"),
         Binding("1", "tab('today')", "Today"),
         Binding("2", "tab('tasks')", "Tasks"),
-        Binding("3", "tab('notes')", "Notes"),
-        Binding("4", "tab('maps')", "Maps"),
+        Binding("3", "tab('sched')", "Schedule"),
+        Binding("4", "tab('notes')", "Notes"),
+        Binding("5", "tab('maps')", "Maps"),
         Binding("a", "add", "Add"),
         Binding("e", "edit", "Edit"),
         Binding("d", "toggle_done", "Done"),
@@ -491,6 +687,11 @@ class AxiomApp(App):
         Binding("A", "add_action", "Action item", show=False),
         Binding("s", "add_sibling", "Sibling", show=False),
         Binding("n", "new_map", "New map", show=False),
+        Binding("left_square_bracket", "sched_shift(-1)", "Previous", show=False),
+        Binding("right_square_bracket", "sched_shift(1)", "Next", show=False),
+        Binding("t", "sched_today", "Today", show=False),
+        Binding("w", "sched_toggle", "Day/week", show=False),
+        Binding("c", "sched_cancel", "Cancel session", show=False),
         Binding("slash", "focus_search", "Search", show=False),
         Binding("f5", "reload", "Refresh", show=False),
         Binding("question_mark", "help", "Help", show=False),
@@ -503,6 +704,8 @@ class AxiomApp(App):
                 yield TodayPane()
             with TabPane("Tasks", id="tasks"):
                 yield TasksPane()
+            with TabPane("Schedule", id="sched"):
+                yield SchedulePane()
             with TabPane("Notes", id="notes"):
                 yield NotesPane()
             with TabPane("Mindmaps", id="maps"):
@@ -521,6 +724,7 @@ class AxiomApp(App):
     def action_reload(self) -> None:
         self.query_one(TodayPane).reload()
         self.query_one(TasksPane).reload()
+        self.query_one(SchedulePane).reload()
         self.query_one(NotesPane).reload()
         self.query_one(MapsPane).reload(keep_map=self.query_one(MapsPane).current_map())
 
@@ -532,12 +736,16 @@ class AxiomApp(App):
     def _tab_changed(self) -> None:
         if self.active_tab == "today":
             self.query_one(TodayPane).reload()
+        elif self.active_tab == "sched":
+            self.query_one(SchedulePane).reload()
 
     # ----------------------------------------------------------- actions
 
     def action_add(self) -> None:
         tab = self.active_tab
-        if tab == "notes":
+        if tab == "sched":
+            self.push_screen(ScheduleEdit(), self._after_change)
+        elif tab == "notes":
             self.push_screen(NoteEdit(), self._after_change)
         elif tab == "maps":
             pane = self.query_one(MapsPane)
@@ -598,6 +806,10 @@ class AxiomApp(App):
             tid = self.query_one(TasksPane).current_id()
             if tid:
                 self.push_screen(TaskEdit(tid), self._after_change)
+        elif tab == "sched":
+            o = self.query_one(SchedulePane).current()
+            if o:
+                self.push_screen(ScheduleEdit(o["event_id"]), self._after_change)
         elif tab == "notes":
             mid = self.query_one(NotesPane).current_id()
             if mid:
@@ -635,9 +847,70 @@ class AxiomApp(App):
             db.complete_task(tid)
         self.action_reload()
 
+    # ------------------------------------------------------ schedule keys
+
+    def _sched(self) -> SchedulePane | None:
+        return self.query_one(SchedulePane) if self.active_tab == "sched" else None
+
+    def action_sched_shift(self, n: int) -> None:
+        pane = self._sched()
+        if pane:
+            pane.shift(n)
+
+    def action_sched_today(self) -> None:
+        pane = self._sched()
+        if pane:
+            pane.go_today()
+
+    def action_sched_toggle(self) -> None:
+        pane = self._sched()
+        if pane:
+            pane.toggle_mode()
+
+    def action_sched_cancel(self) -> None:
+        """Cancel (or un-cancel) the single selected session."""
+        pane = self._sched()
+        if not pane:
+            return
+        o = pane.current()
+        if not o:
+            return
+        if o["skipped"]:
+            db.unskip_occurrence(o["event_id"], o["date"])
+            pane.reload()
+            self.notify(f"{o['title']} is back on "
+                        f"{o['date']:%a %d %b}", title="Restored")
+            return
+
+        def done(ok):
+            if ok:
+                db.skip_occurrence(o["event_id"], o["date"])
+                pane.reload()
+                self.query_one(TodayPane).reload()
+        self.push_screen(
+            Confirm("Cancel just this session?",
+                    f"{o['title']} · {o['date']:%a %d %b} {db.fmt_span(o)}\n"
+                    "The rest of the series stays. Press c again to undo.",
+                    yes_label="Cancel it"), done)
+
     def action_delete(self) -> None:
         tab = self.active_tab
-        if tab == "tasks":
+        if tab == "sched":
+            pane = self.query_one(SchedulePane)
+            o = pane.current()
+            if not o:
+                return
+            ev = db.get_event(o["event_id"])
+
+            def done(ok):
+                if ok:
+                    db.delete_event(o["event_id"])
+                    self.action_reload()
+            self.push_screen(
+                Confirm("Delete this from the schedule?",
+                        f"{ev['title']} · {db.fmt_slots(db.event_slots(ev['id']), limit=3)}\n"
+                        "Every occurrence goes. To drop one day only, press c."), done)
+        elif tab == "tasks":
             tid = self.query_one(TasksPane).current_id()
             if not tid:
                 return

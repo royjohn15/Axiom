@@ -96,6 +96,77 @@ def compose(rows) -> tuple[str, str, str]:
             html.escape("\n".join(lines), quote=False), urgency)
 
 
+def compose_events(occs) -> tuple[str, str, str]:
+    """One notification for the sessions about to start."""
+    now_dt = datetime.now()
+
+    def lead(o) -> str:
+        mins = round((o["start_dt"] - now_dt).total_seconds() / 60)
+        if mins <= 0:
+            return "starting now"
+        if mins == 1:
+            return "in 1 min"
+        if mins < 60:
+            return f"in {mins} min"
+        return f"at {o['start']}"
+
+    if len(occs) == 1:
+        o = occs[0]
+        bits = [f"{db.fmt_span(o)} · {lead(o)}"]
+        if o["location"]:
+            bits.append(o["location"])
+        if o["project"]:
+            bits.append(o["project"])
+        lines = [" · ".join(bits)]
+        if o["notes"]:
+            lines.append(_trim(o["notes"], 100))
+        return o["title"], html.escape("\n".join(lines), quote=False), "normal"
+
+    listed = occs[:MAX_LISTED]
+    lines = [f"• {_trim(o['title'], 40)}  ·  {o['start']}" for o in listed]
+    if len(occs) > MAX_LISTED:
+        lines.append(f"+{len(occs) - MAX_LISTED} more")
+    return (f"{len(occs)} sessions coming up",
+            html.escape("\n".join(lines), quote=False), "normal")
+
+
+def due_event_reminders(grace_minutes: int = 30):
+    """Sessions whose lead time has arrived and were never announced.
+
+    The grace window means a laptop opened an hour into a class doesn't pop a
+    reminder for something already half over.
+    """
+    now_dt = datetime.now()
+    today = now_dt.date()
+    occs = db.occurrences(today - timedelta(days=1), today + timedelta(days=1))
+    con = db.connect()
+    logged = {(r["event_id"], r["occurs_at"]) for r in
+              con.execute("SELECT event_id, occurs_at FROM event_reminder_log")}
+    con.close()
+    out = []
+    for o in occs:
+        if o["remind_min"] is None or o["remind_min"] < 0:
+            continue
+        fire_at = o["start_dt"] - timedelta(minutes=o["remind_min"])
+        if fire_at > now_dt:
+            continue
+        if o["start_dt"] < now_dt - timedelta(minutes=grace_minutes):
+            continue
+        if (o["event_id"], o["start_dt"].isoformat(sep=" ")) in logged:
+            continue
+        out.append(o)
+    return out
+
+
+def mark_event_fired(occ) -> None:
+    con = db.connect()
+    with con:
+        con.execute("INSERT OR IGNORE INTO event_reminder_log "
+                    "(event_id, occurs_at, fired_at) VALUES (?,?,?)",
+                    (occ["event_id"], occ["start_dt"].isoformat(sep=" "), db.now()))
+    con.close()
+
+
 def due_reminders(grace_minutes: int = 60 * 24):
     """Tasks whose reminder time has arrived and was never delivered.
 
@@ -126,6 +197,16 @@ def mark_fired(task_id: int, remind_at: str) -> None:
     con.close()
 
 
+def _announce(title, body, urgency, verbose, what) -> bool:
+    ok = notify(title, body, urgency=urgency, icon="appointment-soon")
+    if verbose:
+        print(f"{'sent' if ok else 'FAILED'}: 1 notification for {what}")
+        print(f"  summary: {title}")
+        for line in body.splitlines():
+            print(f"  body   : {line}")
+    return ok
+
+
 def check(verbose: bool = False) -> int:
     """One reminder sweep. This is what the systemd timer runs."""
     db.init()
@@ -137,18 +218,23 @@ def check(verbose: bool = False) -> int:
 
     if fresh:
         title, body, urgency = compose(fresh)
-        ok = notify(title, body, urgency=urgency)
+        _announce(title, body, urgency, verbose, f"{len(fresh)} task reminder(s)")
         for r in fresh:
             mark_fired(r["id"], r["remind_at"])
-        if verbose:
-            print(f"{'sent' if ok else 'FAILED'}: 1 notification for "
-                  f"{len(fresh)} reminder(s)")
-            print(f"  summary: {title}")
-            for line in body.splitlines():
-                print(f"  body   : {line}")
-    elif verbose:
+
+    # Classes and meetings get their own popup rather than being mixed into the
+    # task list: "in 10 minutes, be somewhere" is a different instruction from
+    # "this is due".
+    sessions = due_event_reminders()
+    if sessions:
+        title, body, urgency = compose_events(sessions)
+        _announce(title, body, urgency, verbose, f"{len(sessions)} session(s)")
+        for o in sessions:
+            mark_event_fired(o)
+
+    if verbose and not fresh and not sessions:
         print("no reminders due")
-    return len(fresh)
+    return len(fresh) + len(sessions)
 
 
 # ------------------------------------------------------------ unit files
@@ -235,4 +321,8 @@ def status() -> int:
     con.close()
     print(f"due now : {len(fresh)}")
     print(f"upcoming: {pend} scheduled reminder(s)")
+    nxt = db.next_occurrence()
+    if nxt:
+        print(f"next up : {nxt['title']} · {db.fmt_day(nxt['date'].isoformat())} "
+              f"{db.fmt_span(nxt)}")
     return 0 if active == "active" else 1

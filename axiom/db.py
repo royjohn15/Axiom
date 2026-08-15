@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
+from collections import defaultdict
 from datetime import datetime, timedelta, date
 from pathlib import Path
 
 PRIORITIES = {0: "none", 1: "low", 2: "med", 3: "high"}
 STATUSES = ("todo", "doing", "done", "cancelled")
 OPEN_STATUSES = ("todo", "doing")
+
+DAY_NAMES = ("monday", "tuesday", "wednesday", "thursday", "friday",
+             "saturday", "sunday")
+DAY_ABBR = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+EVENT_KINDS = ("class", "meeting", "event")
 
 
 def data_dir() -> Path:
@@ -84,12 +91,54 @@ CREATE TABLE IF NOT EXISTS mind_nodes (
 );
 CREATE INDEX IF NOT EXISTS idx_nodes_map ON mind_nodes(map_id, parent_id, pos);
 
+-- ------------------------------------------------------------- schedule
+-- A repeating thing (a class, a standing meeting) is ONE event with several
+-- slots, so "Physiology, Mon 9-10 and Tue 8-9" stays a single row you edit or
+-- delete once. A one-off meeting is the same shape with a dated slot.
+CREATE TABLE IF NOT EXISTS events (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    title      TEXT NOT NULL,
+    kind       TEXT NOT NULL DEFAULT 'class',
+    project    TEXT NOT NULL DEFAULT '',
+    location   TEXT NOT NULL DEFAULT '',
+    notes      TEXT NOT NULL DEFAULT '',
+    starts_on  TEXT,                              -- term start; NULL = always
+    ends_on    TEXT,                              -- term end;   NULL = forever
+    interval_weeks INTEGER NOT NULL DEFAULT 1,    -- 2 = fortnightly
+    remind_min INTEGER NOT NULL DEFAULT 10,       -- -1 = never remind
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS event_slots (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id   INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    weekday    INTEGER,        -- 0=Mon..6=Sun for a repeating slot
+    on_date    TEXT,           -- YYYY-MM-DD for a one-off slot
+    start_time TEXT NOT NULL,  -- HH:MM
+    end_time   TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_slots_event ON event_slots(event_id);
+
+-- a single skipped occurrence: public holiday, cancelled class
+CREATE TABLE IF NOT EXISTS event_skips (
+    event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    on_date  TEXT NOT NULL,
+    reason   TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (event_id, on_date)
+);
+
 -- one row per reminder actually delivered, so the daemon never double-fires
 CREATE TABLE IF NOT EXISTS reminder_log (
     task_id   INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
     remind_at TEXT NOT NULL,
     fired_at  TEXT NOT NULL,
     PRIMARY KEY (task_id, remind_at)
+);
+CREATE TABLE IF NOT EXISTS event_reminder_log (
+    event_id  INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    occurs_at TEXT NOT NULL,
+    fired_at  TEXT NOT NULL,
+    PRIMARY KEY (event_id, occurs_at)
 );
 
 CREATE TABLE IF NOT EXISTS kv (
@@ -336,16 +385,18 @@ def tasks(status=None, project=None, tag=None, priority=None,
 def projects() -> list[str]:
     """Projects that something actually lives in.
 
-    Projects aren't stored in their own table — they're whatever tasks and
-    meeting notes currently say — so they appear and disappear on their own.
-    Meetings have to be part of the union or a project used only by a note
-    would never show up in the filters.
+    Projects aren't stored in their own table — they're whatever tasks, meeting
+    notes and scheduled events currently say — so they appear and disappear on
+    their own. Every table that carries a project has to be in the union, or a
+    project used by only one of them would never show up in the filters.
     """
     con = connect()
     rows = con.execute(
         """SELECT project FROM tasks    WHERE project<>''
            UNION
            SELECT project FROM meetings WHERE project<>''
+           UNION
+           SELECT project FROM events   WHERE project<>''
            ORDER BY project""").fetchall()
     con.close()
     return [r["project"] for r in rows]
@@ -558,6 +609,433 @@ def map_tree(map_id: int):
     return root, kids
 
 
+# ------------------------------------------------------------- schedule
+#
+# Timetables are written, not clicked: "mon 9-10, tue 8-9" is one line and
+# survives being typed into a terminal, a dialog, or a script. Everything below
+# exists to turn that line into slots and slots back into dated occurrences.
+
+def parse_clock(s: str) -> str:
+    """'9' '9am' '9:30' '21:00' '9.30' -> 'HH:MM'."""
+    t = str(s).strip().lower().replace(" ", "").replace(".", ":")
+    m = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?(am|pm)?", t)
+    if not m:
+        raise ValueError(f"not a time: {s!r} — try 9, 9:30, 14:00 or 2pm")
+    h, mi, ap = int(m.group(1)), int(m.group(2) or 0), m.group(3)
+    if ap == "pm" and h < 12:
+        h += 12
+    elif ap == "am" and h == 12:
+        h = 0
+    if not (0 <= h <= 23 and 0 <= mi <= 59):
+        raise ValueError(f"not a time: {s!r}")
+    return f"{h:02d}:{mi:02d}"
+
+
+def _mins(hhmm: str) -> int:
+    h, m = hhmm.split(":")
+    return int(h) * 60 + int(m)
+
+
+def _hhmm(mins: int) -> str:
+    mins %= 24 * 60
+    return f"{mins // 60:02d}:{mins % 60:02d}"
+
+
+def parse_span(s: str, default_minutes: int = 60) -> tuple[str, str]:
+    """'9-10' -> ('09:00','10:00'). A bare time gets a default length."""
+    t = str(s).strip().lower().replace("–", "-").replace("—", "-")
+    t = re.sub(r"\bto\b", "-", t)
+    if "-" in t:
+        a, b = t.split("-", 1)
+        start, end = parse_clock(a), parse_clock(b)
+        # "9-1" means 09:00-13:00, and "9-10pm" means 21:00-22:00. Written
+        # timetables lean on context like this constantly.
+        if not re.search(r"(am|pm)", a) and re.search(r"pm", b) \
+                and _mins(start) < 12 * 60 and _mins(start) + 12 * 60 < _mins(end):
+            start = _hhmm(_mins(start) + 12 * 60)
+        if _mins(end) <= _mins(start) and _mins(end) + 12 * 60 < 24 * 60:
+            end = _hhmm(_mins(end) + 12 * 60)
+        return start, end
+    start = parse_clock(t)
+    return start, _hhmm(_mins(start) + default_minutes)
+
+
+def parse_days(tok: str) -> list[int]:
+    """'mon', 'mon/wed/fri', 'weekdays' -> [0], [0,2,4], [0,1,2,3,4]."""
+    out: list[int] = []
+    for part in re.split(r"[/&+]|\band\b", str(tok)):
+        p = part.strip().lower().rstrip(".")
+        if not p:
+            continue
+        if p in ("weekday", "weekdays"):
+            out += [0, 1, 2, 3, 4]
+        elif p in ("weekend", "weekends"):
+            out += [5, 6]
+        elif p in ("daily", "everyday", "every day", "all", "alldays"):
+            out += list(range(7))
+        else:
+            if len(p) < 3:
+                raise ValueError(f"which day is {part.strip()!r}? write at least "
+                                 "three letters, e.g. mon")
+            hits = [i for i, n in enumerate(DAY_NAMES) if n.startswith(p[:3])]
+            if not hits:
+                raise ValueError(f"not a day: {part.strip()!r}")
+            out += hits
+    return sorted(set(out))
+
+
+def _split_when_time(chunk: str):
+    """Cut 'mon 9-10' into its day part and its time part."""
+    m = re.match(r"^\s*(\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4})\s+(.+)$", chunk)
+    if m:
+        return ("date", m.group(1)), m.group(2).strip()
+    m = re.match(r"^\s*([^\d]+?)\s+(\d.*)$", chunk)
+    if m:
+        return ("days", m.group(1).strip()), m.group(2).strip()
+    if re.match(r"^\s*\d", chunk):
+        return (None, None), chunk.strip()
+    return ("days", chunk.strip()), ""
+
+
+def parse_slots(spec: str, dates: list[str] | None = None) -> list[dict]:
+    """Turn a written timetable into slot rows.
+
+        "mon 9-10, tue 8-9"        two weekly slots at different times
+        "mon/wed/fri 14:00-15:30"  one time, three days
+        "2026-09-01 15:00-16:00"   a one-off
+    """
+    chunks = [c.strip() for c in re.split(r"[;,·\n]", str(spec or "")) if c.strip()]
+    out: list[dict] = []
+    pending: list[int] = []
+    for chunk in chunks:
+        (kind, val), timepart = _split_when_time(chunk)
+        if not timepart:
+            # bare day names — they share the time of the next chunk, so
+            # "mon, wed 9-10" reads the way anyone would expect it to.
+            if kind != "days":
+                raise ValueError(f"no time given in {chunk!r}")
+            pending += parse_days(val)
+            continue
+        start, end = parse_span(timepart)
+        if kind == "date":
+            out.append({"weekday": None, "on_date": parse_when(val).date().isoformat(),
+                        "start_time": start, "end_time": end})
+            pending = []
+            continue
+        days = pending + (parse_days(val) if kind == "days" else [])
+        pending = []
+        if not days:
+            if dates:
+                for d in dates:
+                    out.append({"weekday": None,
+                                "on_date": parse_when(d).date().isoformat(),
+                                "start_time": start, "end_time": end})
+                continue
+            raise ValueError(f"which day is {chunk!r} on? write e.g. 'mon 9-10', "
+                             "or give a date")
+        for wd in days:
+            out.append({"weekday": wd, "on_date": None,
+                        "start_time": start, "end_time": end})
+    if pending:
+        raise ValueError("day names given with no time after them")
+    return out
+
+
+def fmt_slots(slots, limit: int | None = None) -> str:
+    """'Mon 09:00-10:00 · Tue 08:00-09:00' — grouping days that share a time."""
+    by_time: dict[tuple, list] = {}
+    dated = []
+    for s in slots:
+        span = f"{s['start_time']}" + (f"-{s['end_time']}" if s["end_time"] else "")
+        if s["on_date"]:
+            dated.append((s["on_date"], f"{fmt_day(s['on_date'])} {span}"))
+        else:
+            by_time.setdefault(span, []).append(s["weekday"])
+    parts = []
+    for span, wds in by_time.items():
+        parts.append("/".join(DAY_ABBR[w] for w in sorted(set(wds))) + " " + span)
+    parts += [txt for _, txt in sorted(dated)]
+    if limit and len(parts) > limit:
+        return " · ".join(parts[:limit]) + f" +{len(parts) - limit}"
+    return " · ".join(parts)
+
+
+def slots_spec(slots) -> str:
+    """The same slots written the way you'd type them.
+
+    fmt_slots() is for reading; this is for putting back in the edit box, so it
+    has to survive a round trip through parse_slots().
+    """
+    by_time: dict[str, list[int]] = {}
+    dated = []
+    for s in slots:
+        span = f"{s['start_time']}" + (f"-{s['end_time']}" if s["end_time"] else "")
+        if s["on_date"]:
+            dated.append(f"{s['on_date']} {span}")
+        else:
+            by_time.setdefault(span, []).append(s["weekday"])
+    parts = ["/".join(DAY_ABBR[w].lower() for w in sorted(set(wds))) + " " + span
+             for span, wds in by_time.items()]
+    return ", ".join(parts + sorted(dated))
+
+
+def fmt_day(iso: str) -> str:
+    try:
+        d = date.fromisoformat(str(iso)[:10])
+    except ValueError:
+        return str(iso)
+    diff = (d - date.today()).days
+    if diff == 0:
+        return "today"
+    if diff == 1:
+        return "tomorrow"
+    if diff == -1:
+        return "yesterday"
+    if 0 < diff < 7:
+        return d.strftime("%a %d %b")
+    return d.strftime("%d %b %Y") if abs(diff) > 300 else d.strftime("%a %d %b")
+
+
+def _as_date(v) -> date | None:
+    if not v:
+        return None
+    if isinstance(v, date) and not isinstance(v, datetime):
+        return v
+    if isinstance(v, datetime):
+        return v.date()
+    try:
+        return date.fromisoformat(str(v)[:10])
+    except ValueError:
+        return parse_when(str(v)).date()
+
+
+def add_event(title, kind="class", slots=(), project="", location="", notes="",
+              starts_on=None, ends_on=None, interval_weeks=1, remind_min=10) -> int:
+    con = connect()
+    with con:
+        cur = con.execute(
+            """INSERT INTO events (title, kind, project, location, notes, starts_on,
+                                   ends_on, interval_weeks, remind_min,
+                                   created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (title, kind, project, location, notes,
+             _as_date(starts_on).isoformat() if starts_on else None,
+             _as_date(ends_on).isoformat() if ends_on else None,
+             max(1, int(interval_weeks)), int(remind_min), now(), now()))
+        eid = cur.lastrowid
+        _set_slots(con, eid, slots)
+    con.close()
+    return eid
+
+
+def _set_slots(con, event_id, slots) -> None:
+    con.execute("DELETE FROM event_slots WHERE event_id=?", (event_id,))
+    for s in slots:
+        con.execute(
+            "INSERT INTO event_slots (event_id, weekday, on_date, start_time, end_time) "
+            "VALUES (?,?,?,?,?)",
+            (event_id, s.get("weekday"), s.get("on_date"),
+             s["start_time"], s.get("end_time", "")))
+
+
+def update_event(event_id: int, slots=None, **fields) -> None:
+    for key in ("starts_on", "ends_on"):
+        if key in fields:
+            d = _as_date(fields[key])
+            fields[key] = d.isoformat() if d else None
+    con = connect()
+    with con:
+        if fields:
+            fields["updated_at"] = now()
+            sets = ", ".join(f"{k}=?" for k in fields)
+            con.execute(f"UPDATE events SET {sets} WHERE id=?",
+                        (*fields.values(), event_id))
+        if slots is not None:
+            _set_slots(con, event_id, slots)
+            # Moving a class invalidates any reminder already logged for the
+            # old time; drop the log so the new time still notifies.
+            con.execute("DELETE FROM event_reminder_log WHERE event_id=?", (event_id,))
+    con.close()
+
+
+def delete_event(event_id: int) -> None:
+    con = connect()
+    with con:
+        con.execute("DELETE FROM events WHERE id=?", (event_id,))
+    con.close()
+
+
+def get_event(event_id: int):
+    con = connect()
+    row = con.execute("SELECT * FROM events WHERE id=?", (event_id,)).fetchone()
+    con.close()
+    return row
+
+
+def event_slots(event_id: int):
+    con = connect()
+    rows = con.execute(
+        "SELECT * FROM event_slots WHERE event_id=? "
+        "ORDER BY weekday IS NULL, weekday, on_date, start_time", (event_id,)).fetchall()
+    con.close()
+    return rows
+
+
+def events(kind=None, project=None, search=None):
+    where, args = [], []
+    if kind:
+        where.append("kind=?")
+        args.append(kind)
+    if project:
+        where.append("project=?")
+        args.append(project)
+    if search:
+        where.append("(title LIKE ? OR location LIKE ? OR notes LIKE ? OR project LIKE ?)")
+        args += [f"%{search}%"] * 4
+    sql = "SELECT * FROM events"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY kind, title"
+    con = connect()
+    rows = con.execute(sql, args).fetchall()
+    con.close()
+    return rows
+
+
+def skip_occurrence(event_id: int, on_date, reason: str = "") -> None:
+    """Cancel one instance without touching the recurring definition."""
+    con = connect()
+    with con:
+        con.execute("INSERT OR REPLACE INTO event_skips (event_id, on_date, reason) "
+                    "VALUES (?,?,?)", (event_id, _as_date(on_date).isoformat(), reason))
+    con.close()
+
+
+def unskip_occurrence(event_id: int, on_date) -> None:
+    con = connect()
+    with con:
+        con.execute("DELETE FROM event_skips WHERE event_id=? AND on_date=?",
+                    (event_id, _as_date(on_date).isoformat()))
+    con.close()
+
+
+def event_skips(event_id: int | None = None):
+    con = connect()
+    if event_id is None:
+        rows = con.execute("SELECT * FROM event_skips ORDER BY on_date").fetchall()
+    else:
+        rows = con.execute("SELECT * FROM event_skips WHERE event_id=? ORDER BY on_date",
+                           (event_id,)).fetchall()
+    con.close()
+    return rows
+
+
+_ANCHOR = date(2000, 1, 3)          # a Monday, for fortnightly counting
+
+
+def occurrences(day_from, day_to, kind=None, project=None, search=None,
+                include_skipped=False) -> list[dict]:
+    """Expand the stored slots into concrete, dated sessions.
+
+    Everything that shows a timetable — the TUI, the brief, the report, the
+    reminder sweep — goes through here, so they can never disagree about what
+    is on when.
+    """
+    lo, hi = _as_date(day_from), _as_date(day_to)
+    if lo is None or hi is None or hi < lo:
+        return []
+    con = connect()
+    evs = con.execute("SELECT * FROM events").fetchall()
+    slot_rows = con.execute("SELECT * FROM event_slots").fetchall()
+    skips = {(r["event_id"], r["on_date"]): r["reason"]
+             for r in con.execute("SELECT * FROM event_skips").fetchall()}
+    con.close()
+
+    by_event = defaultdict(list)
+    for s in slot_rows:
+        by_event[s["event_id"]].append(s)
+
+    needle = (search or "").lower()
+    out: list[dict] = []
+    for ev in evs:
+        if kind and ev["kind"] != kind:
+            continue
+        if project and ev["project"] != project:
+            continue
+        if needle and needle not in " ".join(
+                (ev["title"], ev["location"], ev["notes"], ev["project"])).lower():
+            continue
+        slots = by_event.get(ev["id"], [])
+        if not slots:
+            continue
+        starts, ends = _as_date(ev["starts_on"]), _as_date(ev["ends_on"])
+        every = max(1, ev["interval_weeks"] or 1)
+        anchor = starts - timedelta(days=starts.weekday()) if starts else _ANCHOR
+        d = lo
+        while d <= hi:
+            reason = skips.get((ev["id"], d.isoformat()))
+            skipped = reason is not None
+            if skipped and not include_skipped:
+                d += timedelta(days=1)
+                continue
+            for s in slots:
+                if s["on_date"]:
+                    if s["on_date"] != d.isoformat():
+                        continue
+                else:
+                    # the validity window only gates the repeating slots — a
+                    # dated one-off is an explicit instruction, not a pattern
+                    if s["weekday"] != d.weekday():
+                        continue
+                    if starts and d < starts:
+                        continue
+                    if ends and d > ends:
+                        continue
+                    if every > 1 and ((d - anchor).days // 7) % every:
+                        continue
+                start_dt = datetime.combine(d, datetime.strptime(
+                    s["start_time"], "%H:%M").time())
+                end_dt = (datetime.combine(d, datetime.strptime(
+                    s["end_time"], "%H:%M").time()) if s["end_time"] else None)
+                out.append({
+                    "event_id": ev["id"], "slot_id": s["id"], "title": ev["title"],
+                    "kind": ev["kind"], "project": ev["project"],
+                    "location": ev["location"], "notes": ev["notes"],
+                    "remind_min": ev["remind_min"], "date": d,
+                    "start": s["start_time"], "end": s["end_time"],
+                    "start_dt": start_dt, "end_dt": end_dt,
+                    "one_off": bool(s["on_date"]),
+                    "skipped": skipped, "skip_reason": reason or "",
+                })
+            d += timedelta(days=1)
+    out.sort(key=lambda o: (o["date"], o["start"], o["title"]))
+    return out
+
+
+def day_schedule(day=None, **kw) -> list[dict]:
+    d = _as_date(day) or date.today()
+    return occurrences(d, d, **kw)
+
+
+def week_schedule(any_day=None, **kw) -> list[dict]:
+    d = _as_date(any_day) or date.today()
+    monday = d - timedelta(days=d.weekday())
+    return occurrences(monday, monday + timedelta(days=6), **kw)
+
+
+def next_occurrence(after: datetime | None = None, horizon_days: int = 60):
+    """The next session starting from `after` — None if nothing is scheduled."""
+    ref = after or datetime.now()
+    for o in occurrences(ref.date(), ref.date() + timedelta(days=horizon_days)):
+        if o["start_dt"] >= ref:
+            return o
+    return None
+
+
+def fmt_span(o: dict) -> str:
+    return o["start"] + (f"–{o['end']}" if o["end"] else "")
+
+
 # ------------------------------------------------------------------ kv
 
 def kv_get(key: str, default=None):
@@ -598,9 +1076,14 @@ def overview(due_soon_days: int = 3) -> dict:
     upcoming_meetings = q("SELECT * FROM meetings WHERE meeting_date>=? "
                           "ORDER BY meeting_date LIMIT 5", nowts)
     con.close()
+    today_sched = day_schedule()
+    tomorrow_sched = day_schedule(date.today() + timedelta(days=1))
     return {
         "overdue": overdue, "due_today": due_today, "due_soon": due_soon,
         "no_due": no_due, "open_count": len(open_tasks),
         "done_week": done_week, "upcoming_meetings": upcoming_meetings,
         "high_priority": [r for r in open_tasks if r["priority"] >= 3],
+        "today_sched": today_sched, "tomorrow_sched": tomorrow_sched,
+        "next_session": next((o for o in today_sched
+                              if o["start_dt"] >= datetime.now()), None),
     }
